@@ -148,10 +148,15 @@ const waitUp = async () => {
     await sleep(250);
   }
 };
-const mkRemote = async (name) =>
-  (await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cli: 'remote', name, path: name }) })).body;
+// Each remote pane's own token, from its creation response (§13).
+const remoteTokens = new Map();
+const mkRemote = async (name) => {
+  const s = (await api('/api/sessions', { method: 'POST', body: JSON.stringify({ cli: 'remote', name, path: name }) })).body;
+  remoteTokens.set(name, s.remoteToken);
+  return s;
+};
 const say = (name, text) => fetch(`${API}/api/remote/${name}/messages?from=agent`, {
-  method: 'POST', headers: { 'content-type': 'text/plain' }, body: text,
+  method: 'POST', headers: { 'content-type': 'text/plain', 'x-am-remote-token': remoteTokens.get(name) }, body: text,
 });
 const metaFor = async (id) => (await api('/api/meta')).body.sessions.find((s) => s.id === id);
 // The same rule the Overview applies, kept deliberately in one line so it
@@ -366,7 +371,7 @@ try {
       const only = (await call('/api/sessions', { method: 'POST', body: JSON.stringify({ cli: 'remote', name: 'solo', path: 'solo' }) })).body;
       const seen = (await call('/api/meta')).body.sessions.find((x) => x.id === only.id);
       check('the first poll finds nothing to read, and records nothing', !seen.output && !seen.read);
-      await fetch(`${base}/api/remote/solo/messages?from=agent`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'THE VERY FIRST REPLY' });
+      await fetch(`${base}/api/remote/solo/messages?from=agent`, { method: 'POST', headers: { 'content-type': 'text/plain', 'x-am-remote-token': only.remoteToken }, body: 'THE VERY FIRST REPLY' });
       const after = (await call('/api/meta')).body.sessions.find((x) => x.id === only.id);
       check('so its very first reply is UNREAD, not baselined away', unread(after),
         JSON.stringify({ output: after.output, read: after.read }));

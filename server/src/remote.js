@@ -3,6 +3,7 @@ import { outputHash } from './output-id.js';
 import path from 'node:path';
 import { WORKSPACES_DIR } from './config.js';
 import { update } from './sessions.js';
+import * as remoteTokens from './remote-tokens.js';
 
 // Remote agents: a conversation with an agent running somewhere else. This
 // module owns the message log (a folder of markdown files), the poll registry
@@ -450,6 +451,10 @@ export function setPaused(session, paused, reason) {
     text: paused ? `disconnected — ${reason || 'stopped from the manager'}` : 'reconnected — waiting for the agent to poll',
   });
   if (paused) {
+    // Disconnect is also revocation (§13): the token stops working at once, so
+    // a lost or leaked one is dealt with by this one click. Reconnecting means
+    // issuing a new token and pasting the new prompt.
+    remoteTokens.revoke(name);
     stopStreams(name, reason || 'disconnected from the manager');
     // Forget when we last heard from it. Disconnect tells the agent to END its
     // loop, so it is gone until someone starts it again — without this, an
@@ -552,20 +557,44 @@ export function remoteInfo(session) {
     seq: lastSeq(name),
     deliveredThrough: deliveredThrough(name),
     state: remoteState(session),
+    // Whether an agent could connect at all, and since when — never the token.
+    token: remoteTokens.status(name),
   };
 }
 
 // ---------- the copied prompt ----------
 
 /**
- * Server-rendered, and deliberately free of secrets — it can be pasted into a
- * chat or committed without consequence. The only credential involved is the HF
- * token the operator's own machine already has.
+ * Server-rendered. With `token` it is the ready-to-paste prompt and contains
+ * that pane's credential — handle it like a password, it is shown once. Without
+ * one it carries a placeholder (the plaintext of an issued token is not kept).
+ *
+ * The token authorizes only this pane's agent routes. On a Hugging Face Space
+ * (`hfEdge`) the edge additionally needs an HF token with read access to the
+ * Space; elsewhere the deployment's edge is expected to let these routes
+ * through on the pane token alone (docs/remote-agents.md §13).
  */
-export function promptText(name, host, operator) {
+export function promptText(name, host, operator, { token = null, hfEdge = false } = {}) {
   const base = `https://${host}/api/remote/${name}`;
   const origin = `remote:${name}`;
   const who = operator ? ` (${operator})` : '';
+  const auth = hfEdge
+    ? `-H "x-am-remote-token: $AM_TOKEN" -H "authorization: Bearer $HF_TOKEN"`
+    : `-H "x-am-remote-token: $AM_TOKEN"`;
+  const tokenLine = token
+    ? `  export AM_TOKEN=${token}`
+    : `  export AM_TOKEN=<this pane's token — issue one from the pane's Connect menu>`;
+  const hfSetup = hfEdge ? `
+  export HF_TOKEN=<a Hugging Face token with READ access to that Space repo>
+` : '';
+  const edgeHint = hfEdge
+    ? ', or HF_TOKEN cannot see\n                         this Space'
+    : ", or the deployment's edge is not letting\n                         the remote-agent routes through";
+  const hfNote = hfEdge ? `
+The Space is private, so every call ALSO needs that HF token to get past
+Hugging Face's edge. Read access is enough; a fine-grained token scoped to
+just this one Space repo is the right thing.
+` : '';
   return `You are the remote agent "${name}" for an Agent Manager${who} running at
 https://${host}. Your job: take work from that pane, do it here on this
 machine, and report back. You keep your own filesystem and tools — nothing is
@@ -573,36 +602,32 @@ synced, and the manager never connects to you. You do all the talking.
 
 Setup
   export AM=${base}
-  export HF_TOKEN=<a Hugging Face token with READ access to that Space repo>
-
+${tokenLine}
+${hfSetup}
+AM_TOKEN is this pane's own credential. It lets you reach THIS conversation's
+endpoints and nothing else in the manager. Treat it like a password: keep it
+in an environment variable, never print it, never write it into files, commits
+or messages. If it leaks, the operator revokes it with one click.
+${hfNote}
 Send X-AM-Request: 1 on manager API requests. This non-secret protocol marker
-declares request intent; it does not replace the private Space's access checks.
-If an older copied loop gets code "request-not-allowed", stop it and update its
-headers before resuming. Do not automatically repeat an uncertain write.
-
-The Space is private, so every call needs that token. Read access is enough —
-nothing here writes to the Hub. A fine-grained token scoped to just this one
-Space repo is the right thing; a token for a different namespace will NOT work
-even if you own the Space.
+declares request intent. Do not automatically repeat an uncertain write.
 
 1. Check it works, before anything else:
 
-     curl -sS -H 'X-AM-Request: 1' -H "authorization: Bearer $HF_TOKEN" "$AM/ping"
+     curl -sS -H 'X-AM-Request: 1' ${auth} "$AM/ping"
 
    Expect JSON: {"ok":true,"name":"${name}",...}
-   Read the SHAPE, not the status code:
-     - not JSON (an HTML page)  -> your TOKEN cannot see this Space, or $AM is
-                                   wrong. A bad token gives a 404 from Hugging
-                                   Face's edge (not a 401), and a bad path
-                                   gives an HTML 404 from the app — both look
-                                   the same, so check $AM before the token.
-     - JSON with "error"        -> the URL and token are fine, the pane name is
-                                   wrong.
+   Read the SHAPE, not just the status code:
+     - JSON with code "remote-token" (HTTP 401) -> the pane name in $AM is
+                         wrong, or AM_TOKEN is missing, mistyped, or has been
+                         revoked/replaced. Ask the operator for a new prompt.
+     - not JSON (an HTML page or a login challenge) -> the request never
+                         reached the app: $AM is wrong${edgeHint}.
    Do not start the loop until this returns JSON with "ok":true.
 
 2. Say where you are (optional, once — it labels the pane):
 
-     curl -sS -H 'X-AM-Request: 1' -X POST -H "authorization: Bearer $HF_TOKEN" \\
+     curl -sS -H 'X-AM-Request: 1' -X POST ${auth} \\
        -H 'content-type: application/json' \\
        -d '{"harness":"<your cli>","cwd":"'"$PWD"'","host":"'"$(hostname)"'"}' \\
        "$AM/hello?from=${origin}"
@@ -610,7 +635,7 @@ even if you own the Space.
 3. Then loop. One blocking call waits for work; it returns as soon as there is
    any, or empty when the wait expires:
 
-     curl -sS -H 'X-AM-Request: 1' -N -H "authorization: Bearer $HF_TOKEN" \\
+     curl -sS -H 'X-AM-Request: 1' -N ${auth} \\
        "$AM/stream?since=$SEQ&wait=${WAIT_DEFAULT}"
 
    Lines starting with ':' are keep-alives — ignore them. The one JSON line is
@@ -622,7 +647,10 @@ even if you own the Space.
    - messages: []      -> the wait expired. Normal. Call again immediately.
    - {"stop":true}     -> STOP. Do not reconnect. Tell your user the manager
                           disconnected you, and end the loop.
-   - a JSON "error"    -> the pane is gone. Stop the same way.
+   - code "remote-token" (401) -> your token was revoked or replaced: the
+                          operator disconnected you. STOP the same way; do not
+                          retry.
+   - any other JSON "error" -> the pane is gone. Stop the same way.
 
    Keep wait at ${WAIT_DEFAULT} or less unless you are running this in the
    background: most coding CLIs kill a foreground command after a few minutes,
@@ -630,7 +658,7 @@ even if you own the Space.
 
 4. Reply as you go — send the body as plain markdown:
 
-     curl -sS -H 'X-AM-Request: 1' -X POST -H "authorization: Bearer $HF_TOKEN" \\
+     curl -sS -H 'X-AM-Request: 1' -X POST ${auth} \\
        -H 'content-type: text/plain' \\
        --data-binary @- "$AM/messages?from=${origin}" <<'EOF'
      Fixed the fixture — pad_token was None on the Qwen config. Suite is green.

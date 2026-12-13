@@ -198,11 +198,13 @@ async function rawAttach(id) {
   return c;
 }
 
+// Pane tokens from creation responses (docs/remote-agents.md §13).
+const paneTokens = new Map();
 // The remote agent's long poll: resolves with the final JSON line.
 const openStream = (name, wait = 60) => {
   const out = { lines: [], final: null, status: null, done: false };
   out.promise = (async () => {
-    const r = await fetch(`${API}/api/remote/${encodeURIComponent(name)}/stream?since=0&wait=${wait}`);
+    const r = await fetch(`${API}/api/remote/${encodeURIComponent(name)}/stream?since=0&wait=${wait}`, { headers: { 'x-am-remote-token': paneTokens.get(name) || '' } });
     out.status = r.status;
     const text = await r.text();
     out.lines = text.split('\n').filter(Boolean);
@@ -264,6 +266,7 @@ try {
   const sid = r.body.id;
   r = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ name: 'laptop', cli: 'remote' }) });
   check('remote pane created', r.status === 201, JSON.stringify(r.body));
+  paneTokens.set('laptop', r.body.remoteToken);
 
   const controller = await attach(sid);
   await waitFor(() => controller.text.includes(MARKER), 8000);

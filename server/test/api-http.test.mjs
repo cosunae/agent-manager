@@ -153,13 +153,15 @@ try {
   assert.equal(empty.status, 200); assert.equal(fs.readFileSync(file, 'utf8'), '');
   const remote = (await call('/api/sessions', { cli: 'remote', name: 'fixture-remote' })).body;
   const name = remote.remote.name;
-  const prompt = await fetch(`${base}/api/remote/${name}/messages`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'synthetic agent response' });
+  const RT = { 'x-am-remote-token': remote.remoteToken };
+  const prompt = await fetch(`${base}/api/remote/${name}/messages`, { method: 'POST', headers: { ...RT, 'content-type': 'text/plain' }, body: 'synthetic agent response' });
   assert.equal(prompt.status, 200, 'remote route fallback remains attributed');
   const messages = (await call(`/api/sessions/${remote.id}/remote`, undefined, 'GET')).body.messages;
-  const rejected = await call(`/api/remote/${name}/messages`, { text: [] }); assert.equal(rejected.status, 400);
+  const rejected = await call(`/api/remote/${name}/messages`, { text: [] }, 'POST', RT); assert.equal(rejected.status, 400);
   assert.deepEqual((await call(`/api/sessions/${remote.id}/remote`, undefined, 'GET')).body.messages, messages);
   assert.equal((await call(`/api/sessions/${remote.id}/remote/paused`, { paused: true })).status, 200);
-  const paused = await call(`/api/remote/${name}/messages`, { text: 'fixture' }); assert.equal(paused.status, 409); assert.equal(paused.body.stop, true); assert.ok(paused.body.reason); assert.ok(paused.body.code);
+  // Disconnect revokes the pane's token: the agent is refused, not just told to stop.
+  const paused = await call(`/api/remote/${name}/messages`, { text: 'fixture' }, 'POST', RT); assert.equal(paused.status, 401); assert.equal(paused.body.code, 'remote-token');
   const client = (await call('/api/sessions', { cli: 'claude', name: 'not-started' })).body;
   const emptyAttachment = await fetch(`${base}/api/sessions/${client.id}/attachments`, {
     method: 'POST', headers: { 'x-am-origin': 'operator', 'x-am-request': '1', 'content-type': 'application/octet-stream', 'x-file-name': 'empty.txt' }, body: '', signal: AbortSignal.timeout(2000),

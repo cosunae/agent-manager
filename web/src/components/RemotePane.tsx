@@ -48,7 +48,11 @@ export default function RemotePane({
   const [editing, setEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState(session.name);
   const [connectOpen, setConnectOpen] = useState(false);
-  const [prompt, setPrompt] = useState<string | null>(null);
+  // A prompt that carries a live token (just created, or just issued) is shown
+  // once; any other prompt has a placeholder where the token goes.
+  const [prompt, setPrompt] = useState<string | null>(() => api.takeFreshRemotePrompt(session.id));
+  const [hasSecret, setHasSecret] = useState(() => prompt !== null);
+  const [issuing, setIssuing] = useState(false);
   const [copied, setCopied] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -103,8 +107,20 @@ export default function RemotePane({
 
   const loadPrompt = useCallback(async () => {
     if (!name) return;
-    try { setPrompt(await api.getRemotePrompt(name)); } catch { setPrompt('could not load the connect prompt'); }
-  }, [name]);
+    try { setPrompt(await api.getRemotePrompt(session.id)); setHasSecret(false); } catch { setPrompt('could not load the connect prompt'); }
+  }, [name, session.id]);
+
+  const issueToken = async () => {
+    if (issuing) return;
+    if (info?.token?.issued && !window.confirm('Issue a new token for this agent? The current token stops working at once, and an agent using it is disconnected.')) return;
+    setIssuing(true);
+    try {
+      const { remoteToken: _token, remotePrompt, ...next } = await api.issueRemoteToken(session.id);
+      setPrompt(remotePrompt);
+      setHasSecret(true);
+      setInfo(next);
+    } catch { setErr('could not issue a token'); } finally { setIssuing(false); }
+  };
 
   // Nothing has ever spoken from the other side, so this pane's whole job right
   // now is pairing: open the connect popover once, unasked. It closes like any
@@ -114,8 +130,8 @@ export default function RemotePane({
     if (!neverConnected || autoOpened.current) return;
     autoOpened.current = true;
     setConnectOpen(true);
-    loadPrompt();
-  }, [neverConnected, loadPrompt]);
+    if (prompt === null) loadPrompt();
+  }, [neverConnected, loadPrompt, prompt]);
 
   // Anchored popover, so dismissal works the way every other popover does.
   useEffect(() => {
@@ -164,7 +180,10 @@ export default function RemotePane({
   const togglePaused = async () => {
     if (!info) return;
     try {
-      setInfo(await api.setRemotePaused(session.id, !info.paused));
+      const wasPaused = info.paused;
+      setInfo(await api.setRemotePaused(session.id, !wasPaused));
+      // Disconnect revoked the token, so reconnecting means issuing a new one.
+      if (wasPaused) { setConnectOpen(true); loadPrompt(); }
       await refresh();
     } catch { setErr('could not change the connection'); }
   };
@@ -266,19 +285,26 @@ export default function RemotePane({
                 <div className="rp-pop-head">
                   <span>connect an agent as <b>{name}</b></span>
                   <span className="spacer" />
+                  <button className="mini-btn" onClick={issueToken} disabled={issuing}
+                    title={info?.token?.issued ? 'Issue a new token — revokes the current one' : 'Issue a token so an agent can connect'}
+                  >{issuing ? 'issuing…' : 'new token'}</button>
                   <button className="mini-btn" onClick={copy} disabled={!prompt}>{copied ? 'copied' : 'copy'}</button>
                   <button className="mini-btn" onClick={() => setConnectOpen(false)}><CloseGlyph /></button>
                 </div>
                 <pre className="rp-pop-prompt">{prompt ?? 'loading…'}</pre>
                 <div className="rp-pop-foot">
-                  paste into a coding CLI on the machine you want to work from · nothing here is secret
+                  {hasSecret
+                    ? 'contains this agent\'s token — treat it like a password · it is shown only now · paste into a coding CLI on the machine you want to work from'
+                    : info?.token?.issued
+                      ? `a token was issued ${info.token.issuedAt ? new Date(info.token.issuedAt).toLocaleString() : ''} and is not shown again · "new token" replaces it`
+                      : 'no token yet — an agent cannot connect · "new token" issues one'}
                 </div>
               </div>
             )}
           </div>
           <button
             className="mini-btn"
-            title={paused ? 'Reconnect — let an agent poll again' : 'Disconnect — tell the agent to stop'}
+            title={paused ? 'Reconnect — then issue a new token for the agent' : 'Disconnect — stop the agent and revoke its token'}
             onClick={(e) => { e.stopPropagation(); togglePaused(); }}
           >{paused ? <PlayGlyph /> : <StopGlyph />}</button>
           <button className="mini-btn ph-close" title="Close" onClick={(e) => { e.stopPropagation(); onClose(); }}><CloseGlyph /></button>

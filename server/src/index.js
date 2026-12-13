@@ -28,6 +28,7 @@ import { createSkillsService, skillTargetDirs, retiredSkillTargetDirs } from './
 import { deployUpstreamTree, deployedFrom, exclusively, isBehind, upstreamShaFromMessage } from './update-deploy.js';
 import { cliUpdateStatus, startCliUpdate, configureCliUpdate } from './cli-update.js';
 import * as remote from './remote.js';
+import * as remoteTokens from './remote-tokens.js';
 import * as store from './sessions.js';
 import * as groups from './groups.js';
 import * as order from './order.js';
@@ -252,6 +253,28 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
 process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
 process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));
 
+const REMOTE_GATE_HEADER = 'x-am-remote-gate';
+const REMOTE_AGENT_ROUTE = /^\/api\/remote\/([a-z0-9-]{1,40})\/(ping|hello|stream|messages)$/;
+const REMOTE_AGENT_METHODS = { ping: ['GET'], hello: ['POST'], stream: ['GET'], messages: ['GET', 'POST'] };
+function remoteGate(req, res, next) {
+  if (req.headers[REMOTE_GATE_HEADER] === undefined) return next();
+  const m = req.path.match(REMOTE_AGENT_ROUTE);
+  if (m && REMOTE_AGENT_METHODS[m[2]].includes(req.method)) return next();
+  res.status(403).json({ error: 'this address only serves the remote-agent API', code: 'remote-gate' });
+}
+// The pane's own token, for the agent-facing routes of that pane only.
+// Unknown name and wrong token answer identically, so the API does not reveal
+// which agents exist to a caller that holds no token.
+function requireRemoteToken(req, res, next) {
+  if (remoteTokens.verify(req.params.name, remoteTokens.fromRequest(req))) return next();
+  res.set('WWW-Authenticate', 'Bearer realm="agent-manager remote agent"');
+  res.status(401).json({
+    error: 'unknown remote agent, or its token is missing, wrong, or revoked',
+    code: 'remote-token',
+    hint: `send this pane's token as ${remoteTokens.TOKEN_HEADER}; the operator can issue a new one from the pane's Connect menu`,
+  });
+}
+
 const app = express();
 // Framing policy first: every response, refusals and errors included, says who may embed the app.
 app.use(frameAncestors(FRAME_ANCESTORS));
@@ -268,6 +291,14 @@ const boards = createBoards(boardsConfig(process.env, { dataDir: DATA_DIR, state
   admitClient: (revoke) => admitClient(revoke),
 });
 app.use('/board', (req, res) => boards.proxy(req, res));
+// Remote-agent gate (docs/remote-agents.md §13). A deployment whose edge lets
+// the agent-facing remote routes through WITHOUT its own login (so a remote
+// machine needs only its pane token) marks those requests with this header.
+// Such a request may reach exactly those routes, spelled exactly, and nothing
+// else: a path the edge's matcher and Express would read differently (case,
+// encoding, dot segments, a WebSocket upgrade) is refused here rather than
+// trusted. The routes themselves then demand the pane's token.
+app.use(remoteGate);
 // Admission precedes body parsing, upload streaming and operations capture.
 app.use(requestAdmission(requestPolicy));
 const api = apiRoutes(app, createValidator({ cliExists: cliById, sessionExists: store.get, groupExists: groups.get }));
@@ -1655,15 +1686,13 @@ api.post('/api/agents/:id/stop', promptBody, (req, res) => {
 });
 
 // ---------- remote agents (/api/remote) — docs/remote-agents.md §5 ----------
-// The one INBOUND API: an agent on the operator's own laptop polls these to take
-// work and report back. There is no app-level credential here on purpose — the
-// Space is private, so HF's edge is the gate, and the name in the path is honest
-// labelling exactly like ?from= in the agent API above. Everything sits behind
-// the public-Space lock like every other route.
-//
-// Read §11 of the design before adding anything here: reaching this API at all
-// requires a token that can see the Space, and that token is equivalent to a
-// shell in this container. These routes are for the operator's own machines.
+// The one INBOUND API: an agent on another machine polls these to take work and
+// report back. Each agent-facing route requires THAT pane's own token
+// (requireRemoteToken; §13 of the design): a token opens one conversation and
+// nothing else, so a compromised remote machine cannot reach the rest of the
+// manager. A deployment may let exactly these routes past its login on the
+// token alone; remoteGate confines such requests to them. Everything still sits
+// behind the public-Space lock like every other route.
 
 const paneFor = (name) => store.list().find((s) => s.remote?.name === name) || null;
 
@@ -1671,7 +1700,7 @@ const paneFor = (name) => store.list().find((s) => s.remote?.name === name) || n
 // this, so a disconnected loop ends instead of spinning.
 const STOP_PAUSED = { stop: true, reason: 'disconnected from the manager' };
 
-api.get('/api/remote/:name/ping', (req, res) => {
+api.get('/api/remote/:name/ping', requireRemoteToken, (req, res) => {
   const name = req.params.name;
   const s = paneFor(name);
   // JSON, so the copied prompt can tell "wrong name" (this) from "your token
@@ -1691,7 +1720,7 @@ api.get('/api/remote/:name/ping', (req, res) => {
   });
 });
 
-api.post('/api/remote/:name/hello', express.json({ limit: '8kb' }), (req, res) => {
+api.post('/api/remote/:name/hello', requireRemoteToken, express.json({ limit: '8kb' }), (req, res) => {
   const name = req.params.name;
   const s = paneFor(name);
   if (!s) return res.status(404).json({ error: `no remote agent named '${name}' in this Space` });
@@ -1710,7 +1739,7 @@ api.post('/api/remote/:name/hello', express.json({ limit: '8kb' }), (req, res) =
 
 // The one blocking call. Writes ':connected' immediately (which also flushes
 // headers through the edge), ':hb' every 25 s, then exactly one JSON line.
-api.get('/api/remote/:name/stream', (req, res, next) => {
+api.get('/api/remote/:name/stream', requireRemoteToken, (req, res, next) => {
   const name = req.params.name;
   const s = paneFor(name);
   if (!s) return res.status(404).json({ error: `no remote agent named '${name}' in this Space` });
@@ -1727,7 +1756,7 @@ api.get('/api/remote/:name/stream', (req, res, next) => {
 
 // The same thing without blocking: the short-polling fallback for a proxy that
 // kills long connections, and what the browser pane polls.
-api.get('/api/remote/:name/messages', (req, res) => {
+api.get('/api/remote/:name/messages', requireRemoteToken, (req, res) => {
   const name = req.params.name;
   const s = paneFor(name);
   if (!s) return res.status(404).json({ error: `no remote agent named '${name}' in this Space` });
@@ -1745,7 +1774,7 @@ api.get('/api/remote/:name/messages', (req, res) => {
 // The agent speaks. text/plain markdown is the primary shape (a heredoc into
 // curl never trips over quoting), JSON {text} also accepted — same convention as
 // the agent-to-agent API.
-api.post('/api/remote/:name/messages', promptBody, (req, res) => {
+api.post('/api/remote/:name/messages', requireRemoteToken, promptBody, (req, res) => {
   const name = req.params.name;
   const s = paneFor(name);
   if (!s) return res.status(404).json({ error: `no remote agent named '${name}' in this Space` });
@@ -1768,12 +1797,18 @@ api.post('/api/remote/:name/messages', promptBody, (req, res) => {
     res.status(e.statusCode || 500).json({ error: e.message, code: e.code, board: { posted: false } }));
 });
 
-// The thing the operator copies. Contains no secret — just a URL and a name.
+// The prompt the operator copies. Operator-facing: it is not one of the
+// agent routes, so the remote gate refuses it and it stays behind the
+// deployment's own login. Without a fresh token it carries a placeholder —
+// the plaintext of an issued token is not kept anywhere to put back in.
+const remotePromptFor = (name, req, token = null) => {
+  const host = process.env.SPACE_HOST || req.headers.host || 'localhost:7860';
+  return remote.promptText(name, host, operatorName(), { token, hfEdge: !!process.env.SPACE_ID });
+};
 api.get('/api/remote/:name/prompt', (req, res) => {
   const name = req.params.name;
   if (!paneFor(name)) return res.status(404).json({ error: `no remote agent named '${name}' in this Space` });
-  const host = process.env.SPACE_HOST || req.headers.host || 'localhost:7860';
-  res.type('text/plain; charset=utf-8').send(remote.promptText(name, host, operatorName()));
+  res.type('text/plain; charset=utf-8').send(remotePromptFor(name, req));
 });
 
 // ---------- remote panes, addressed by session id (what the browser uses) ----------
@@ -1788,6 +1823,39 @@ api.get('/api/sessions/:id/remote', (req, res) => {
     // since=0 (a fresh pane) gets the tail; an incremental poll gets the delta.
     messages: since ? remote.messagesSince(s.remote.name, since) : remote.allMessages(s.remote.name),
   });
+});
+
+api.get('/api/sessions/:id/remote/prompt', (req, res) => {
+  const s = store.get(req.params.id);
+  if (!s) return res.status(404).json({ error: 'not found' });
+  if (!isRemote(s.cli) || !s.remote?.name) return res.status(400).json({ error: 'not a remote agent' });
+  res.type('text/plain; charset=utf-8').send(remotePromptFor(s.remote.name, req));
+});
+
+// Issue a new token for this pane (§13). Replaces — and so revokes — the
+// previous one: an agent still using it is refused from its next request, and
+// any open poll is closed now. The plaintext is in this response only.
+api.post('/api/sessions/:id/remote/token', (req, res) => {
+  const s = store.get(req.params.id);
+  if (!s) return res.status(404).json({ error: 'not found' });
+  if (!isRemote(s.cli) || !s.remote?.name) return res.status(400).json({ error: 'not a remote agent' });
+  const name = s.remote.name;
+  const hadToken = remoteTokens.status(name).issued;
+  const token = remoteTokens.issue(name);
+  if (hadToken) remote.stopStreams(name, 'this agent\'s token was replaced — the operator issued a new one');
+  const next = s.remote.paused ? remote.setPaused(s, false) : (store.get(s.id) || s);
+  res.set('Cache-Control', 'no-store');
+  res.json({ ok: true, ...remote.remoteInfo(next), remoteToken: token, remotePrompt: remotePromptFor(name, req, token) });
+});
+
+// Revoke without disconnecting the conversation (Disconnect also revokes).
+api.delete('/api/sessions/:id/remote/token', (req, res) => {
+  const s = store.get(req.params.id);
+  if (!s) return res.status(404).json({ error: 'not found' });
+  if (!isRemote(s.cli) || !s.remote?.name) return res.status(400).json({ error: 'not a remote agent' });
+  const revoked = remoteTokens.revoke(s.remote.name);
+  if (revoked) remote.stopStreams(s.remote.name, 'this agent\'s token was revoked');
+  res.json({ ok: true, revoked, ...remote.remoteInfo(store.get(s.id) || s) });
 });
 
 // Disconnect / reconnect — what the sidebar's stop and play buttons mean here.
@@ -3563,9 +3631,14 @@ function createSession({ name, cli, groupId, path: reqPath, prompt, model, effor
     return { error: `${remote.REMOTE_FOLDER}/ holds remote agents' message logs — pick another folder` };
   }
   const s = store.create({ name: finalName, cli, path: chosen, ...launch });
+  // Kept off `s`, which is the store's own record and gets persisted.
+  let remoteToken = null;
   if (remoteSlug) {
     remote.ensureFolder(remoteSlug);
     store.update(s.id, { remote: { name: remoteSlug, paused: false, peer: null } });
+    // The pane's own credential, minted with it (§13). The plaintext leaves in
+    // this creation's response and nowhere else.
+    remoteToken = remoteTokens.issue(remoteSlug);
   }
   if (s.path) { try { fs.mkdirSync(workspacePath(s.path), { recursive: true }); } catch {} }
   if (groupId && groups.get(groupId)) groups.attach(groupId, s.id);
@@ -3600,7 +3673,7 @@ function createSession({ name, cli, groupId, path: reqPath, prompt, model, effor
     }
   }
   boards.sessionCreated(s, { personal: boardsPersonal });
-  return s;
+  return remoteToken ? { ...s, remoteToken } : s;
 }
 
 // Adoption records a stopped Claude session bound to an existing conversation.
@@ -3642,6 +3715,15 @@ api.post('/api/sessions', async (req, res) => {
   const s = createSession({ name, cli, groupId, path: reqPath, prompt, model, effort, boardsPersonal: req.body?.boards?.personal !== false });
   if (!s) return res.status(400).json({ error: 'bad path' });
   if (s.error) return res.status(400).json({ error: s.error });
+  if (s.remoteToken) {
+    // Shown once: the creator gets the token and the ready-to-paste prompt
+    // that carries it. Neither can be fetched again later.
+    const { remoteToken, ...created } = s;
+    const fresh = store.get(s.id) || created;
+    res.set('Cache-Control', 'no-store');
+    return res.status(201).json({ ...fresh, remote: remote.remoteInfo(fresh), running: false, state: 'stopped',
+      remoteToken, remotePrompt: remotePromptFor(fresh.remote.name, req, remoteToken) });
+  }
   res.status(201).json({ ...s, running: false, state: 'stopped' });
 });
 
@@ -4207,7 +4289,7 @@ api.delete('/api/sessions/:id', async (req, res) => {
   // Close the agent's poll and drop the in-memory log, so a pane later created
   // with the same name reads the folder fresh instead of inheriting a ghost.
   // The folder itself stays on disk, like every other session's files.
-  if (isRemote(s.cli) && s.remote?.name) remote.forget(s.remote.name);
+  if (isRemote(s.cli) && s.remote?.name) { remoteTokens.revoke(s.remote.name); remote.forget(s.remote.name); }
   groups.detachSession(s.id);
   order.drop(`s:${s.id}`);
   boards.sessionRemoved(s.id);
@@ -4350,7 +4432,16 @@ const server = http.createServer(app);
 // and every other route here answers in milliseconds.
 server.requestTimeout = 0;
 const wss = new WebSocketServer({ noServer: true });
-server.on('upgrade', terminalUpgrade(wss, requestPolicy));
+// No WebSocket is a remote-agent route: an upgrade marked by the remote gate
+// (see remoteGate) is refused before any terminal logic runs.
+const terminalUpgradeHandler = terminalUpgrade(wss, requestPolicy);
+server.on('upgrade', (req, socket, head) => {
+  if (req.headers[REMOTE_GATE_HEADER] !== undefined) {
+    try { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); } catch {}
+    return;
+  }
+  return terminalUpgradeHandler(req, socket, head);
+});
 // Without these listeners a transport error (client reset, listen failure)
 // throws out of the EventEmitter and crashes the process.
 // A bind failure surfaces on both emitters; the server handler below owns it, so

@@ -65,6 +65,22 @@ export const quickStart = (
 export const nextName = (cli: string): Promise<{ cli: string; name: string }> =>
   fetch(`/api/next-name?cli=${encodeURIComponent(cli)}`).then(json);
 
+// A new remote pane's connect prompt carries its token, and the server hands it
+// out exactly once — in the creation response. Held here, in memory only, until
+// that pane mounts and takes it; never put in session state or storage.
+const freshRemotePrompts = new Map<string, string>();
+export const takeFreshRemotePrompt = (id: string): string | null => {
+  const p = freshRemotePrompts.get(id) ?? null;
+  freshRemotePrompts.delete(id);
+  return p;
+};
+const keepRemotePrompt = (s: Session & { remoteToken?: string; remotePrompt?: string }): Session => {
+  if (typeof s?.remotePrompt !== 'string') return s;
+  const { remoteToken: _t, remotePrompt, ...rest } = s;
+  freshRemotePrompts.set(rest.id, remotePrompt);
+  return rest as Session;
+};
+
 const createRequest = (payload: {
   cli: string;
   name?: string;
@@ -73,7 +89,7 @@ const createRequest = (payload: {
   prompt?: string;
   boards?: { personal?: boolean };
 } & LaunchChoice): Promise<Session> => {
-  const send = (requestId?: string) => fetch('/api/sessions', {method:'POST',headers:HEADERS,body:JSON.stringify({...payload,...(requestId?{requestId}:{})})}).then(json);
+  const send = (requestId?: string) => fetch('/api/sessions', {method:'POST',headers:HEADERS,body:JSON.stringify({...payload,...(requestId?{requestId}:{})})}).then(json).then(keepRemotePrompt);
   return payload.cli==='codex' ? withCreationIntent(payload,send) : send();
 };
 
@@ -494,9 +510,15 @@ export const getRemoteLog = (id: string, since = 0, signal?: AbortSignal): Promi
 // server's deliver() shim decides what "typing at it" means.
 export const sayToRemote = (id: string, text: string) => sendInput(id, text);
 
-// text/plain, and free of secrets by design — safe to put on a clipboard.
-export const getRemotePrompt = (name: string): Promise<string> =>
-  fetch(`/api/remote/${encodeURIComponent(name)}/prompt`).then((r) => decodeResponse<string>(r, 'text'));
+// text/plain, with a placeholder where the token goes: an issued token's
+// plaintext is not kept anywhere, so it cannot be fetched again.
+export const getRemotePrompt = (id: string): Promise<string> =>
+  fetch(`/api/sessions/${id}/remote/prompt`).then((r) => decodeResponse<string>(r, 'text'));
+
+// Mint a new token for the pane — replacing (revoking) the current one — and
+// get the ready-to-paste prompt that carries it. Shown once.
+export const issueRemoteToken = (id: string): Promise<RemoteInfo & { remoteToken: string; remotePrompt: string }> =>
+  fetch(`/api/sessions/${id}/remote/token`, { method: 'POST', headers: HEADERS }).then(json);
 
 export const setRemotePaused = (id: string, paused: boolean): Promise<RemoteInfo> =>
   fetch(`/api/sessions/${id}/remote/paused`, { method: 'POST', headers: HEADERS, body: JSON.stringify({ paused }) }).then(json);
