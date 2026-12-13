@@ -93,23 +93,25 @@ try {
   assert.ok(attachmentId);
 
   const remote = (await json('/api/sessions', { method: 'POST', body: JSON.stringify({ cli: 'remote', name: 'fixture-peer', prompt: 'fixture work' }) })).body;
+  const RT = { 'x-am-remote-token': remote.remoteToken };
+  assert.match(remote.remoteToken, /^amr_/, 'creation returns the pane token once');
   const remoteState = () => json(`/api/sessions/${remote.id}/remote`).then((res) => res.body);
   const before = await remoteState();
   for (const route of ['/api/remote/fixture-peer/stream', '/api/remote/fixture-peer/messages?agent=1']) {
-    assert.equal((await json(route, {}, false)).status, 403);
-    assert.equal((await fetch(origin + route, { method: 'HEAD' })).status, 403);
+    assert.equal((await json(route, { headers: RT }, false)).status, 403);
+    assert.equal((await fetch(origin + route, { method: 'HEAD', headers: RT })).status, 403);
   }
   assert.deepEqual(await remoteState(), before, 'rejected reads cannot establish contact or acknowledge work');
-  assert.equal((await json('/api/remote/fixture-peer/hello', { method: 'POST', headers: { 'content-type': 'application/json', 'x-am-origin': 'remote:fixture-peer' }, body: '{}' })).status, 200);
-  const stream = await fetch(origin + '/api/remote/fixture-peer/stream?since=0&wait=5', { headers: REQUEST_HEADERS });
+  assert.equal((await json('/api/remote/fixture-peer/hello', { method: 'POST', headers: { ...RT, 'content-type': 'application/json', 'x-am-origin': 'remote:fixture-peer' }, body: '{}' })).status, 200);
+  const stream = await fetch(origin + '/api/remote/fixture-peer/stream?since=0&wait=5', { headers: { ...REQUEST_HEADERS, ...RT } });
   assert.equal(stream.status, 200);
   assert.match(await stream.text(), /fixture work/);
   const reply = await fetch(origin + '/api/remote/fixture-peer/messages', { method: 'POST', headers: {
-    ...REQUEST_HEADERS, 'content-type': 'text/plain',
+    ...REQUEST_HEADERS, ...RT, 'content-type': 'text/plain',
   }, body: 'fixture reply' });
   assert.equal(reply.status, 200);
   const waiting = new AbortController();
-  const pending = await fetch(origin + '/api/remote/fixture-peer/stream?since=99&wait=5', { headers: REQUEST_HEADERS, signal: waiting.signal });
+  const pending = await fetch(origin + '/api/remote/fixture-peer/stream?since=99&wait=5', { headers: { ...REQUEST_HEADERS, ...RT }, signal: waiting.signal });
   assert.equal(pending.status, 200); waiting.abort();
   const prompt = await fetch(origin + '/api/remote/fixture-peer/prompt').then((res) => res.text());
   assert.match(prompt, /X-AM-Request: 1/);

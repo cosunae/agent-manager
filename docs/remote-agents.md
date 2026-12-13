@@ -2,7 +2,9 @@
 
 Status: **phase 1 implemented** · Branch: `feat/remote-agents` · Written 2026-07-30
 (revised same day: markdown-folder store, no pane keys; then built, which changed
-four things — see §12)
+four things — see §12). **Superseded on auth by §13 (2026-12-12): every remote pane now has
+its own token, and the agent routes require it.** Where §1–§11 say "HF token and nothing else" or
+"no pane keys", read §13.
 
 A fourth kind of pane. `shell` is a process, `files`/`trace` are panels, and a **remote agent**
 is a *conversation with an agent that runs somewhere else* — the operator's laptop, a GPU box,
@@ -577,7 +579,115 @@ tick from that and nothing else.
   terminal panes (a flat header needs the Files pane's flex override), and agent markdown
   rendered as unstyled `<pre>`, so code blocks looked like prose. A typecheck cannot see either.
 
-## Appendix — draft of the copied prompt
+## 13. Per-pane tokens (2026-12-12)
+
+§2 argued that a second secret next to the HF token buys nothing. That holds on a private HF
+Space with one operator, but not for a deployment behind a site-wide login (e.g. Caddy basic
+auth). There, every remote machine needs the site password, and that password opens
+**everything**: every pane, every terminal, the shell. One compromised laptop means the whole
+manager is compromised, and so are the other remotes. This section replaces that model with one
+credential per remote pane.
+
+### 13.1 What the token is
+
+- **Minted when the pane is created** (`POST /api/sessions` with `cli: "remote"`): `amr_` + 32
+  random bytes, base64url. The creation response carries it **once**, as `remoteToken`, together
+  with `remotePrompt`, the ready-to-paste prompt with the token embedded
+  (`Cache-Control: no-store`).
+- **Stored as a SHA-256 digest only**, in `state/remote-tokens.json` (mode 600), keyed by the
+  pane's slug. It is deliberately not in the session record, because session objects are returned
+  by many routes and copied into exports. 256 random bits need no salt or KDF: there is nothing
+  to brute-force, and a KDF would only add latency to every poll. The plaintext is never stored,
+  logged or derivable.
+- **Scope: exactly that pane's agent routes**: `GET ping`, `POST hello`, `GET stream`,
+  `GET|POST messages` under `/api/remote/<name>/`. It is not accepted anywhere else, and it is not
+  accepted for another pane's name.
+- **Presented as** `X-AM-Remote-Token: amr_…`, or `Authorization: Bearer amr_…` where nothing else
+  needs that header. The `amr_` prefix keeps an HF token in `Authorization` (needed on a private
+  HF Space, where the prompt sends both) from being mistaken for one.
+- **Refusals are uniform:** an unknown name, a missing token, a wrong token, a revoked token and
+  another pane's token all get the same `401 {"code":"remote-token"}`. Verification is
+  constant-time, and an unknown name still performs the comparison, so neither the body nor the
+  timing reveals which agents exist.
+
+### 13.2 Lifecycle
+
+| Operator action | Effect on the token |
+|---|---|
+| Create the pane | token minted, shown once (creation response, Connect popover) |
+| **new token** (`POST /api/sessions/:id/remote/token`) | old one **revoked**, open polls closed with `{"stop":true}` at once, new one shown once; a disconnected pane is reconnected |
+| **Disconnect** (`POST …/remote/paused {paused:true}`) | **revoked**: a lost or leaked token is dealt with in one click |
+| Reconnect (`{paused:false}`) | no token; the pane opens Connect, where the operator issues a new one |
+| Revoke only (`DELETE …/remote/token`) | revoked, conversation stays connected-capable |
+| Delete the pane | revoked; a later pane with the same name gets a different token |
+
+`GET /api/sessions/:id/remote` reports `token: {issued, issuedAt}`, never the token or its digest.
+A re-fetched prompt (`GET /api/sessions/:id/remote/prompt`) has a placeholder where the token goes.
+
+**Upgrade note:** panes created before this change have no token, so their agents get 401 until
+the operator issues one ("new token") and pastes the new prompt.
+
+### 13.3 Token only, without the site login: the edge carve-out
+
+The operator chose that a remote machine needs **only** its pane token, not the site password.
+The app has no login of its own (it trusts its edge), so this is an edge rule plus an app-side
+guard.
+
+**The edge** lets exactly the agent routes through without its login, and **marks** those
+requests with `X-AM-Remote-Gate`. It overwrites any client-supplied value; the logged-in branch
+strips it. Caddy:
+
+```caddyfile
+am.example.org {
+	# Remote agents authenticate with their own per-pane token (docs/remote-agents.md §13).
+	@remote_agent path_regexp ^/api/remote/[a-z0-9-]{1,40}/(ping|hello|stream|messages)$
+	handle @remote_agent {
+		request_header X-AM-Remote-Gate token-only
+		reverse_proxy 127.0.0.1:7860 {
+			flush_interval -1   # the stream is a long poll with 25 s keep-alives
+		}
+	}
+	# Everything else: the site login, as before.
+	handle {
+		basic_auth {
+			operator <bcrypt hash>
+		}
+		request_header -X-AM-Remote-Gate
+		reverse_proxy 127.0.0.1:7860
+	}
+}
+```
+
+(`basic_auth` is Caddy ≥ 2.8's spelling; older versions call it `basicauth`.)
+
+**The app** (`remoteGate` in `server/src/index.js`) treats any request carrying
+`X-AM-Remote-Gate` as unauthenticated-at-the-edge. Such a request may reach only those five
+method+path combinations, spelled exactly: lowercase, no trailing slash, no percent-encoding, no
+dot segments. Everything else gets `403 {"code":"remote-gate"}`, including the operator-facing
+`/api/remote/<name>/prompt`, every other API route, static files, and WebSocket upgrades (refused
+on the raw socket before any terminal logic). So if the edge matcher and Express ever disagree
+about a path (case, encoding, normalisation), the result is a refusal, never a way past the login.
+The token check on the route still applies on top.
+
+**Without the carve-out** (a private HF Space, or an edge that keeps its login on everything),
+nothing changes for the operator. The agent sends the pane token in addition to whatever the edge
+needs (on a Space, the prompt includes the HF token as before), so a pane name alone no longer
+lets one machine drive another's conversation.
+
+### 13.4 What this does and does not protect
+
+- A compromised remote machine yields **one conversation**: it can read what the operator sends
+  that pane and post as that agent, until the operator clicks Disconnect. It cannot reach other
+  panes, terminals, files, settings, or other remotes.
+- The token is a bearer secret in the remote machine's environment and in the pasted prompt. The
+  prompt tells the agent not to print or commit it. Whoever can read that machine's environment
+  has the token, which is the point of making it this narrow.
+- Brute force is not a practical concern at 256 bits. No lockout is implemented, so a flood of
+  bad tokens costs only the existing per-request work.
+- Transport security is the edge's job (HTTPS). The token is never sent in a URL, so it does not
+  end up in access logs.
+
+## Appendix — draft of the copied prompt (pre-§13; the live text is `promptText` in `server/src/remote.js`)
 
 Server-rendered by `GET /api/remote/:name/prompt` with `HOST` and `NAME` filled in. This is the
 whole pairing mechanism, so it is written to be pasteable into any coding CLI and to fail loudly

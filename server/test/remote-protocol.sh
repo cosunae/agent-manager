@@ -2,7 +2,10 @@
 # End-to-end test of the remote-agent protocol against a throwaway server.
 SC=/tmp/claude-1000/-data-workspaces-agent-manager/bb5087f8-c501-4fae-ba56-6c57f9ab745e/scratchpad
 B=localhost:7901
-curl() { command curl -H 'X-AM-Request: 1' "$@"; }
+# Agent calls carry the pane's token (docs/remote-agents.md §13); it is set
+# from the creation response below. Operator calls ignore the header.
+TOKEN=
+curl() { command curl -H 'X-AM-Request: 1' ${TOKEN:+-H "x-am-remote-token: $TOKEN"} "$@"; }
 pass=0; fail=0
 ok()   { pass=$((pass+1)); echo "  PASS  $1"; }
 bad()  { fail=$((fail+1)); echo "  FAIL  $1"; echo "        got: $2"; }
@@ -12,6 +15,8 @@ echo "== 1. creation (the §8 flow: name it, queue a task) =="
 R=$(curl -s -X POST -H 'content-type: application/json' \
   -d '{"cli":"remote","name":"laptop","prompt":"have a look at the failing test in trl/trainer"}' $B/api/sessions)
 ID=$(echo "$R" | jq -r .id)
+TOKEN=$(echo "$R" | jq -r .remoteToken)
+check "creation returns the pane token" "$(echo "$TOKEN" | cut -c1-4)" "amr_"
 check "path is remote-agents/<slug>" "$(echo "$R" | jq -r .path)" "remote-agents/laptop"
 check "remote slug minted"          "$(echo "$R" | jq -r .remote.name)" "laptop"
 check "queued prompt is seq 1"      "$(curl -s $B/api/remote/laptop/ping | jq -r .seq)" "1"

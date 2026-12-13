@@ -201,6 +201,9 @@ export interface RemoteInfo {
   // this and claims nothing beyond it.
   deliveredThrough: number;
   state: SessionState;
+  // Whether this pane has a live token (docs/remote-agents.md §13). Never the
+  // token itself: that is only in the response that minted it.
+  token?: { issued: boolean; issuedAt: string | null };
 }
 
 // Which bucket an agent falls in — one per meaningful state, plus `all`. This is
